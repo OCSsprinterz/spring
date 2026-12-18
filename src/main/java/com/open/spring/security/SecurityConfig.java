@@ -187,6 +187,10 @@ public class SecurityConfig {
                         .requestMatchers("/api/analytics/**").hasAnyAuthority("ROLE_USER", "ROLE_ADMIN", "ROLE_TEACHER", "ROLE_STUDENT")
                         .requestMatchers("/api/grades**").hasAnyAuthority("ROLE_USER", "ROLE_ADMIN", "ROLE_TEACHER", "ROLE_STUDENT")
                         .requestMatchers("/api/plant/**").hasAnyAuthority("ROLE_USER", "ROLE_ADMIN", "ROLE_TEACHER", "ROLE_STUDENT")
+                        // Group-chat email unsubscribe links are capability URLs: the token in the
+                        // email is the credential, so clicking the stop-emails button needs no login.
+                        .requestMatchers(HttpMethod.GET, "/api/groups/chat/email/unsubscribe").permitAll()
+                        .requestMatchers(HttpMethod.POST, "/api/groups/chat/email/unsubscribe").permitAll()
                         .requestMatchers("/api/groups/**").hasAnyAuthority("ROLE_USER", "ROLE_ADMIN", "ROLE_TEACHER", "ROLE_STUDENT")
                         .requestMatchers("/api/grade-prediction/**").hasAnyAuthority("ROLE_USER", "ROLE_ADMIN", "ROLE_TEACHER", "ROLE_STUDENT")
                         .requestMatchers("/api/admin-evaluation/**").hasAnyAuthority("ROLE_TEACHER", "ROLE_ADMIN")

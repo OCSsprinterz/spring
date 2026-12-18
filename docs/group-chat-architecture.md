@@ -146,6 +146,28 @@ Every route needs a signed-in account (the JWT cookie from `POST /authenticate`)
 | POST | `/api/groups/chat/{groupId}/files` | Upload `{filename, base64Data}`; 400 when `filename` isn't a valid path, 409 `{message, filename}` when a file is already shared at that path, 503 `{message, filename}` with `Retry-After` when S3 is unavailable for a moment, checking the path or writing the file. Broadcasts `sendFileServer` with `filename` and `size`, not the bytes | Any signed-in account |
 | GET | `/api/groups/chat/analytics/{personId}` | Message and file counts across a person's groups | Any signed-in account |
 
+## Email notifications, replies and stop-emails
+
+Each new group-chat message (not a call record) emails every other member who has an email address and has not clicked "Stop emails" for that group. The sender is skipped. Emails go through the existing SMTP system (`Email.sendHtmlEmailViaSmtp`) on a background thread, so SMTP failures never block or fail the chat send.
+
+Every recipient gets their own email:
+- **Reply-To** is `local+g-<token>@domain`, where the token is that member's subscription token for this group.
+- **Reply** goes to the same mailbox, where `GroupChatEmailImapPoller` reads unseen mail over IMAP and `GroupChatEmailReplyService` posts the cleaned reply into the group chat as that member (broadcast over the existing `/topic/group/{id}`). Replies are accepted only while the subscription is active, the person is still a member of the group, and the sender address matches the member's email on file. Quoted text is stripped; empty replies are ignored. Messages without a reply token are left unseen.
+- **Stop-emails button** links to `GET /api/groups/chat/email/unsubscribe?token=<token>` (HTML confirmation, sets `enabled=false`). The same URL accepts POST for RFC 8058 one-click unsubscribe; emails also carry `List-Unsubscribe` and `List-Unsubscribe-Post` headers.
+
+| Method | Route | Operation | Who |
+|---|---|---|---|
+| GET, POST | `/api/groups/chat/email/unsubscribe?token=<token>` | Turn off group-chat emails for one member; 200 HTML, 400 with no token, 404 for an unknown token | Anyone (the token is the capability), permitted in `SecurityConfig` and listed in `permissions.json` `free` |
+
+Settings are under `group-chat.email.*` in `application.properties` (`enabled`, `base-url`, `from-address`, `reply-domain`, `imap-enabled`, `imap-host`, `imap-port`, `imap-poll-ms`, `imap-initial-delay-ms`). IMAP uses the same username/password as SMTP; `imap-host` defaults to `imap.<smtp host>` (`imap.gmail.com` for Gmail).
+
+| Data | Where | Notes |
+|---|---|---|
+| Email subscriptions | SQL: `group_chat_email_subscription` (`group_id`, `person_id`, `token`, `enabled`, `created_at`, `updated_at`), created by `GroupChatEmailSubscriptionTableInitializer` | One row per member per group, unique on `(group_id, person_id)` and `token`; created lazily on the first email. A row with `enabled=false` means the member clicked Stop emails. |
+
+- Tests: `./mvnw test -Dtest='GroupChatEmail*Test'`.
+- Known issue: the app polls the reply mailbox itself with the existing Gmail credentials; if `GROUP_CHAT_EMAIL_IMAP_ENABLED=false` replies are not read, though emails and the stop link still work.
+
 ## Mentors
 
 A mentor is an account with `ROLE_MENTOR` and no teacher or admin role. Flask verifies mentors, and `POST /api/person/mentor/confirm` gives the role. A mentor never talks with a student privately, and the team manages its mentors. `MentorRules` holds every rule as a static method; `MentorAccess` loads what they need about a group (its members, through `GroupsJpaRepository.findMembersOf`, and whether it is a class group). A refusal answers 403 with `{"error": ..., "reason": ...}`; a page shows its own words for the reason. Requests from and about anyone else get the same answers as before, and skip the members query.

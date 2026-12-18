@@ -18,6 +18,8 @@
   "free": [
     "POST /api/cs-pathway/setup-report/{pairingCode}",
     "GET /api/grades/read-gist/{id}",
+    "GET /api/groups/chat/email/unsubscribe",
+    "POST /api/groups/chat/email/unsubscribe",
     "GET /api/leaderboard",
     "GET /api/leaderboard/game/{gameName}",
     "GET /api/leaderboard/top/{limit}",

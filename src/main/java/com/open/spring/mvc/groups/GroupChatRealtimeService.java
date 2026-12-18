@@ -4,6 +4,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataAccessException;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.stereotype.Service;
@@ -15,7 +16,6 @@ import com.open.spring.mvc.reactions.ChatType;
 import com.open.spring.mvc.reactions.MessageReactionService;
 import com.open.spring.mvc.reactions.Reaction;
 
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -23,7 +23,6 @@ import lombok.extern.slf4j.Slf4j;
  * It uses {@link SimpMessagingTemplate} to broadcast messages to corresponding specific group topics.
  */
 @Service
-@RequiredArgsConstructor
 @Slf4j
 public class GroupChatRealtimeService {
 
@@ -33,6 +32,30 @@ public class GroupChatRealtimeService {
     private final GroupsJpaRepository groupsRepository;
     private final SimpMessagingTemplate messagingTemplate;
     private final MessageReactionService reactionService;
+    private final GroupChatEmailNotifier emailNotifier;
+
+    @Autowired
+    public GroupChatRealtimeService(GroupChatService groupChatService,
+                                    GroupsJpaRepository groupsRepository,
+                                    SimpMessagingTemplate messagingTemplate,
+                                    MessageReactionService reactionService,
+                                    GroupChatEmailNotifier emailNotifier) {
+        this.groupChatService = groupChatService;
+        this.groupsRepository = groupsRepository;
+        this.messagingTemplate = messagingTemplate;
+        this.reactionService = reactionService;
+        this.emailNotifier = emailNotifier;
+    }
+
+    /**
+     * Constructor kept for tests and callers that predate email notifications.
+     */
+    public GroupChatRealtimeService(GroupChatService groupChatService,
+                                    GroupsJpaRepository groupsRepository,
+                                    SimpMessagingTemplate messagingTemplate,
+                                    MessageReactionService reactionService) {
+        this(groupChatService, groupsRepository, messagingTemplate, reactionService, null);
+    }
 
     /** Saves the message, tells the group, and returns the group's messages as saved. */
     public List<GroupChatMessage> publishMessage(Long groupId, String message, String image, AuthenticatedIdentity identity) {
@@ -72,6 +95,17 @@ public class GroupChatRealtimeService {
                 .build();
 
         broadcastToGroup(groupId, event);
+
+        // Email notifications go to group members after the chat message is saved and broadcast.
+        // Call records (call started/ended) are not chat messages and don't send email.
+        if (emailNotifier != null && !CallRecord.isIn(message)) {
+            try {
+                emailNotifier.notifyGroupMessage(groupId, group.getName(), persisted.getAuthor(),
+                        persisted.getAuthor_uid(), persisted.getMessage(), persisted.getImage());
+            } catch (RuntimeException e) {
+                log.warn("Could not start group-chat email notifications for group {}", groupId, e);
+            }
+        }
         return saved;
     }
 

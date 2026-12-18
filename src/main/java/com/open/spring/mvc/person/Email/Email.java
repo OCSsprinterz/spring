@@ -20,6 +20,9 @@ import java.util.Properties;
 
 import jakarta.mail.MessagingException;
 import jakarta.mail.Multipart;
+import jakarta.mail.internet.MimeBodyPart;
+import jakarta.mail.internet.MimeMessage;
+import jakarta.mail.internet.MimeMultipart;
 import org.json.JSONObject;
 
 //dot env for email username/password
@@ -231,17 +234,45 @@ public class Email
       }
    }
 
+   /**
+    * The mailbox username used by the existing SMTP mail system, for other mail
+    * features (such as the group-chat reply poller) that need the same credentials.
+    */
+   public static String configuredEmailUsername() {
+      return resolveCredential("EMAIL_USERNAME", "spring.mail.username");
+   }
+
+   public static String configuredEmailPassword() {
+      return resolveCredential("EMAIL_PASSWORD", "spring.mail.password");
+   }
+
+   public static String configuredSmtpHost() {
+      return resolveCredential("EMAIL_SMTP_HOST", "spring.mail.host");
+   }
+
+   private static String safeHeader(String value) {
+      if (value == null) {
+         return null;
+      }
+      return value.replaceAll("[\\r\\n]+", " ").trim();
+   }
+
    private static void sendViaSmtp(String recipient, String subject, String body) {
-      String sender = resolveCredential("EMAIL_USERNAME", "spring.mail.username");
-      String password = resolveCredential("EMAIL_PASSWORD", "spring.mail.password");
-      String smtpHost = resolveCredential("EMAIL_SMTP_HOST", "spring.mail.host");
+      sendViaSmtp(recipient, subject, body, null, null, null);
+   }
+
+   private static void sendViaSmtp(String recipient, String subject, String plainBody,
+                                   String htmlBody, String replyTo, Map<String, String> headers) {
+      String sender = configuredEmailUsername();
+      String password = configuredEmailPassword();
+      String smtpHost = configuredSmtpHost();
       String smtpPort = resolveCredential("EMAIL_SMTP_PORT", "spring.mail.port");
 
       if (sender == null || password == null) {
          throw new IllegalStateException("Email credentials are not configured. Set EMAIL_USERNAME and EMAIL_PASSWORD or spring.mail.username/password.");
       }
 
-      java.util.Properties properties = System.getProperties();
+      java.util.Properties properties = new java.util.Properties();
       properties.put("mail.smtp.auth", "true");
       properties.put("mail.smtp.starttls.enable", "true");
       properties.put("mail.smtp.host", smtpHost != null && !smtpHost.isBlank() ? smtpHost : "smtp.gmail.com");
@@ -256,16 +287,53 @@ public class Email
       });
 
       try {
-         jakarta.mail.internet.MimeMessage message = new jakarta.mail.internet.MimeMessage(session);
+         MimeMessage message = new MimeMessage(session);
          message.setFrom(new jakarta.mail.internet.InternetAddress(sender));
          message.addRecipient(jakarta.mail.Message.RecipientType.TO, new jakarta.mail.internet.InternetAddress(recipient));
-         message.setSubject(subject);
-         message.setContent(body, "text/plain; charset=UTF-8");
+         message.setSubject(safeHeader(subject), "UTF-8");
+         if (replyTo != null && !replyTo.isBlank()) {
+            message.setReplyTo(new jakarta.mail.internet.InternetAddress[]{
+                    new jakarta.mail.internet.InternetAddress(safeHeader(replyTo))});
+         }
+         if (headers != null) {
+            for (Map.Entry<String, String> header : headers.entrySet()) {
+               if (header.getKey() == null || header.getKey().isBlank() || header.getValue() == null) {
+                  continue;
+               }
+               message.setHeader(safeHeader(header.getKey()), safeHeader(header.getValue()));
+            }
+         }
+         if (htmlBody != null && !htmlBody.isBlank()) {
+            MimeMultipart multipart = new MimeMultipart("alternative");
+            MimeBodyPart textPart = new MimeBodyPart();
+            textPart.setText(sanitizeText(plainBody), "UTF-8");
+            multipart.addBodyPart(textPart);
+            MimeBodyPart htmlPart = new MimeBodyPart();
+            htmlPart.setContent(htmlBody, "text/html; charset=UTF-8");
+            multipart.addBodyPart(htmlPart);
+            message.setContent(multipart);
+         } else {
+            message.setContent(sanitizeText(plainBody == null ? "" : plainBody),
+                    "text/plain; charset=UTF-8");
+         }
          jakarta.mail.Transport.send(message);
          System.out.println("Mail successfully sent");
       } catch (MessagingException mex) {
          throw new IllegalStateException("SMTP delivery failed", mex);
       }
+   }
+
+   /**
+    * Sends a multipart text + HTML email through the existing SMTP system, with optional
+    * Reply-To and extra headers (such as List-Unsubscribe). Used by group-chat email
+    * notifications so replies and the stop-emails button work.
+    */
+   public static void sendHtmlEmailViaSmtp(String recipient, String subject, String plainBody,
+                                           String htmlBody, String replyTo, Map<String, String> headers) {
+      if (recipient == null || recipient.isBlank()) {
+         throw new IllegalArgumentException("Recipient is required.");
+      }
+      sendViaSmtp(recipient.trim(), subject, plainBody, htmlBody, replyTo, headers);
    }
   
    public static void sendEmail(String recipient, String subject, Multipart multipart){

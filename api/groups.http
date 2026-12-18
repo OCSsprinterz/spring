@@ -158,3 +158,8 @@ Accept: application/json
 
 DELETE {{baseUrl}}/api/groups/{{createGroup.response.body.$.id}}
 Accept: application/json
+
+### 16. Stop group-chat notification emails with the token from a notification email -> 200 HTML (no login needed)
+# The token is stored in group_chat_email_subscription.token for the member and group.
+GET {{baseUrl}}/api/groups/chat/email/unsubscribe?token={{unsubscribeToken}}
+Accept: text/html
