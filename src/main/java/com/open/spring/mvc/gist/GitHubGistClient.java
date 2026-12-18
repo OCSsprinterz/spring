@@ -3,6 +3,8 @@ package com.open.spring.mvc.gist;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Map;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.*;
 import org.springframework.http.client.HttpComponentsClientHttpRequestFactory;
 import org.springframework.stereotype.Service;
@@ -16,7 +18,10 @@ import org.apache.hc.core5.util.Timeout;
 @Service
 public class GitHubGistClient {
     private final RestTemplate rest;
-    public GitHubGistClient() {
+    private final String apiBaseUrl;
+    @Autowired
+    public GitHubGistClient(@Value("${github.api.base-url}") String apiBaseUrl) {
+        this.apiBaseUrl = apiBaseUrl.replaceAll("/$", "");
         var timeout = Timeout.ofSeconds(10);
         var config = RequestConfig.custom().setResponseTimeout(timeout)
             .setConnectionRequestTimeout(timeout).build();
@@ -25,7 +30,10 @@ public class GitHubGistClient {
         rest = new RestTemplate(new HttpComponentsClientHttpRequestFactory(HttpClients.custom()
             .setConnectionManager(connections).setDefaultRequestConfig(config).disableRedirectHandling().build()));
     }
-    GitHubGistClient(RestTemplate rest) { this.rest = rest; }
+    GitHubGistClient(RestTemplate rest, String apiBaseUrl) {
+        this.rest = rest;
+        this.apiBaseUrl = apiBaseUrl.replaceAll("/$", "");
+    }
     public String validateIdentity(String token) {
         if (token == null || !token.matches("[A-Za-z0-9_]{20,512}")) {
             throw new GistException(400, "GIST_TOKEN_INVALID", "Enter a valid GitHub personal access token.");
@@ -81,7 +89,7 @@ public class GitHubGistClient {
         headers.setContentType(MediaType.APPLICATION_JSON);
         if (token != null && !token.isBlank()) headers.setBearerAuth(token);
         try {
-            var response = rest.exchange("https://api.github.com" + path, method, new HttpEntity<>(body, headers), Map.class);
+            var response = rest.exchange(apiBaseUrl + path, method, new HttpEntity<>(body, headers), Map.class);
             if (!response.getStatusCode().is2xxSuccessful()) throw invalidResponse();
             return response;
         } catch (HttpStatusCodeException e) {

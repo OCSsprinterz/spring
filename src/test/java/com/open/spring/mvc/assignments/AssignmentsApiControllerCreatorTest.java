@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -27,6 +28,7 @@ import org.springframework.security.core.userdetails.User;
 import org.springframework.security.core.userdetails.UserDetails;
 import org.springframework.test.util.ReflectionTestUtils;
 
+import com.open.spring.mvc.aiconnections.AiHouseSettingsRepository;
 import com.open.spring.mvc.assignments.AssignmentsApiController.AssignmentDto;
 import com.open.spring.mvc.groups.CourseGroupProperties;
 import com.open.spring.mvc.groups.Groups;
@@ -131,9 +133,18 @@ class AssignmentsApiControllerCreatorTest {
             List<String> creatorUids,
             List<String> courseCodes,
             Boolean teamTeach) {
+        return autoCreateWithUnit(caller, creatorUids, courseCodes, teamTeach, null);
+    }
+
+    private ResponseEntity<?> autoCreateWithUnit(
+            UserDetails caller,
+            List<String> creatorUids,
+            List<String> courseCodes,
+            Boolean teamTeach,
+            String unit) {
         return controller.autoCreateAssignment(
             "Sample Assignment", CONTENT_URL, "", null, null,
-            null, null, creatorUids, courseCodes, teamTeach, caller);
+            null, null, creatorUids, courseCodes, teamTeach, unit, caller);
     }
 
     @SuppressWarnings("unchecked")
@@ -156,7 +167,7 @@ class AssignmentsApiControllerCreatorTest {
     void aPageDescriptionIsStoredWithoutTheLegacyContentUrlMarker() {
         controller.autoCreateAssignment(
             "Sample Assignment", CONTENT_URL, "  Play the game  ",
-            null, null, null, null, null, null, null, caller("admin", "ROLE_ADMIN"));
+            null, null, null, null, null, null, null, null, caller("admin", "ROLE_ADMIN"));
 
         ArgumentCaptor<Assignment> saved = ArgumentCaptor.forClass(Assignment.class);
         verify(assignmentRepo).save(saved.capture());
@@ -340,6 +351,79 @@ class AssignmentsApiControllerCreatorTest {
         ResponseEntity<?> response = autoCreate(caller("sneaky-student", "ROLE_STUDENT"), null, null, false);
 
         assertEquals(403, response.getStatusCode().value());
+        verify(assignmentRepo, never()).save(any(Assignment.class));
+    }
+
+    @Test
+    void syncUserSetsTheUnitOfANewAssignment() {
+        ResponseEntity<?> response = autoCreateWithUnit(
+            caller("pages-bot", "ROLE_ASSIGNMENT_SYNC"), List.of("AdityaS-2010"), null, false, " 2 ");
+
+        assertEquals(201, response.getStatusCode().value());
+        assertEquals("2", ((AssignmentDto) response.getBody()).getUnit());
+    }
+
+    @Test
+    void syncUserChangesTheUnitOfAnExistingAssignment() {
+        Assignment existing = assignment(10L, "pilot", firstCreator);
+        existing.setContentUrl(CANONICAL_CONTENT_URL);
+        existing.setUnit("1");
+        when(assignmentRepo.findFirstByContentUrlOrderByIdAsc(CANONICAL_CONTENT_URL)).thenReturn(existing);
+
+        ResponseEntity<?> response = autoCreateWithUnit(
+            caller("pages-bot", "ROLE_ASSIGNMENT_SYNC"), List.of("AdityaS-2010"), null, false, "3");
+
+        assertEquals(200, response.getStatusCode().value());
+        assertEquals("3", existing.getUnit());
+        verify(assignmentRepo).save(existing);
+    }
+
+    @Test
+    void syncUserClearsTheUnitWhenThePageDropsIt() {
+        Assignment existing = assignment(10L, "pilot", firstCreator);
+        existing.setContentUrl(CANONICAL_CONTENT_URL);
+        existing.setUnit("1");
+        when(assignmentRepo.findFirstByContentUrlOrderByIdAsc(CANONICAL_CONTENT_URL)).thenReturn(existing);
+
+        ResponseEntity<?> response = autoCreateWithUnit(
+            caller("pages-bot", "ROLE_ASSIGNMENT_SYNC"), List.of("AdityaS-2010"), null, false, "  ");
+
+        assertEquals(200, response.getStatusCode().value());
+        assertNull(existing.getUnit());
+        verify(assignmentRepo).save(existing);
+    }
+
+    @Test
+    void aCallWithoutUnitLeavesTheStoredUnitAlone() {
+        // The browser's call shape: no unit parameter at all.
+        Assignment existing = assignment(10L, "pilot", firstCreator);
+        existing.setContentUrl(CANONICAL_CONTENT_URL);
+        existing.setUnit("1");
+        when(assignmentRepo.findFirstByContentUrlOrderByIdAsc(CANONICAL_CONTENT_URL)).thenReturn(existing);
+
+        autoCreate(caller("admin", "ROLE_ADMIN"), null);
+
+        assertEquals("1", existing.getUnit());
+        verify(assignmentRepo, never()).save(any(Assignment.class));
+    }
+
+    @Test
+    void aStudentCannotSetAUnit() {
+        Person attacker = student(7L, "sneaky-student");
+        when(personRepo.findByUid("sneaky-student")).thenReturn(attacker);
+
+        ResponseEntity<?> response = autoCreateWithUnit(caller("sneaky-student", "ROLE_STUDENT"), null, null, null, "1");
+
+        assertEquals(403, response.getStatusCode().value());
+        verify(assignmentRepo, never()).save(any(Assignment.class));
+    }
+
+    @Test
+    void aTooLongUnitIsRejectedBeforeAnythingIsSaved() {
+        ResponseEntity<?> response = autoCreateWithUnit(
+            caller("pages-bot", "ROLE_ASSIGNMENT_SYNC"), List.of("AdityaS-2010"), null, false, "x".repeat(101));
+
+        assertEquals(400, response.getStatusCode().value());
         verify(assignmentRepo, never()).save(any(Assignment.class));
     }
 
@@ -605,9 +689,9 @@ class AssignmentsApiControllerCreatorTest {
             Assignment assignment = assignment("Score 0.9 — Strong / Exceptional\nGreat.\nScore 0.8 — Adequate\nFine.");
             flagged(10L);
             when(assignmentRepo.findById(1L)).thenReturn(Optional.of(assignment));
-            when(rubricService.generateRubric(any(), any(), any(), eq(1.0))).thenReturn(READY_RUBRIC);
+            when(rubricService.generateRubric(any(), any(), any(), eq(1.0), isNull())).thenReturn(READY_RUBRIC);
             when(submissionRepo.findById(10L)).thenReturn(Optional.of(submission(10L, true)));
-            when(aiGradingService.grade(any()))
+            when(aiGradingService.grade(any(), isNull()))
                     .thenReturn(AssignmentAiGradingService.GradeResult.graded(0.9, 4, "Completed work.", false));
 
             service().runOnce();
@@ -624,10 +708,10 @@ class AssignmentsApiControllerCreatorTest {
             Assignment assignment = assignment(Assignment.DEFAULT_AI_RUBRIC);
             flagged(10L);
             when(assignmentRepo.findById(1L)).thenReturn(Optional.of(assignment));
-            when(rubricService.generateRubric(eq("Inheritance"), anyString(), isNull(), eq(1.0))).thenReturn(READY_RUBRIC);
+            when(rubricService.generateRubric(eq("Inheritance"), anyString(), isNull(), eq(1.0), isNull())).thenReturn(READY_RUBRIC);
             when(submissionRepo.findById(10L)).thenReturn(Optional.of(submission(10L, true)));
             AssignmentAiGradingService.GradeResult graded = AssignmentAiGradingService.GradeResult.graded(0.85, 3, "Good.", false);
-            when(aiGradingService.grade(any())).thenReturn(graded);
+            when(aiGradingService.grade(any(), isNull())).thenReturn(graded);
 
             service().runOnce();
 
@@ -640,11 +724,11 @@ class AssignmentsApiControllerCreatorTest {
         void leavesSubmissionsFlaggedWhenRubricStillUnavailable() throws Exception {
             flagged(10L);
             when(assignmentRepo.findById(1L)).thenReturn(Optional.of(assignment(Assignment.DEFAULT_AI_RUBRIC)));
-            when(rubricService.generateRubric(any(), any(), any(), any())).thenReturn(null);
+            when(rubricService.generateRubric(any(), any(), any(), any(), isNull())).thenReturn(null);
 
             service().runOnce();
 
-            verify(aiGradingService, never()).grade(any());
+            verify(aiGradingService, never()).grade(any(), any());
             verifyNoInteractions(gradingService);
         }
 
@@ -657,8 +741,22 @@ class AssignmentsApiControllerCreatorTest {
 
             service().runOnce();
 
-            verify(aiGradingService, never()).grade(any());
+            verify(aiGradingService, never()).grade(any(), any());
             verifyNoInteractions(gradingService);
+        }
+
+        @Test
+        void gradeNowUsesTheRequestingTeacherForBothTheMissingRubricAndTheSingleGrade() throws Exception {
+            Person teacher = AssignmentCreatorFixtures.teacher(8L, "teacher");
+            when(submissionRepo.findById(10L)).thenReturn(Optional.of(submission(10L, true)));
+            when(jdbcTemplate.queryForObject(anyString(), eq(Long.class), eq(10L))).thenReturn(1L);
+            when(assignmentRepo.findById(1L)).thenReturn(Optional.of(assignment(Assignment.DEFAULT_AI_RUBRIC)));
+            when(rubricService.generateRubric(any(), any(), any(), eq(1.0), eq(teacher))).thenReturn(READY_RUBRIC);
+            when(aiGradingService.grade(any(), eq(teacher)))
+                    .thenReturn(AssignmentAiGradingService.GradeResult.graded(0.85, 3, "Good.", false));
+
+            assertEquals("graded", service().gradeNow(10L, teacher).status());
+            verify(gradingService).recordAiGrade(eq(10L), eq(AssignmentSubmission.FIRST_REVISION), any());
         }
 
         @Test
@@ -666,7 +764,7 @@ class AssignmentsApiControllerCreatorTest {
             flagged(10L);
             when(assignmentRepo.findById(1L)).thenReturn(Optional.of(assignment(READY_RUBRIC)));
             when(submissionRepo.findById(10L)).thenReturn(Optional.of(submission(10L, true)));
-            when(aiGradingService.grade(any()))
+            when(aiGradingService.grade(any(), isNull()))
                     .thenReturn(AssignmentAiGradingService.GradeResult.graded(0.85, 3, "Good.", false));
             org.mockito.Mockito.doReturn(GradingResult.of(GradingOutcome.MANUAL_OVERRIDE_KEPT,
                     new SubmissionGradingState(10L, 1, 0.95, "Teacher", null, 0.85, "Good.", 3, true, 0.95, "Teacher", false, null)))
@@ -684,7 +782,7 @@ class AssignmentsApiControllerCreatorTest {
             flagged(10L);
             when(assignmentRepo.findById(1L)).thenReturn(Optional.of(assignment(READY_RUBRIC)));
             when(submissionRepo.findById(10L)).thenReturn(Optional.of(submission(10L, true)));
-            when(aiGradingService.grade(any()))
+            when(aiGradingService.grade(any(), isNull()))
                     .thenReturn(AssignmentAiGradingService.GradeResult.notGradeable("No readable content"));
 
             service().runOnce();
@@ -698,7 +796,7 @@ class AssignmentsApiControllerCreatorTest {
             flagged(10L);
             when(assignmentRepo.findById(1L)).thenReturn(Optional.of(assignment(READY_RUBRIC)));
             when(submissionRepo.findById(10L)).thenReturn(Optional.of(submission(10L, true)));
-            when(aiGradingService.grade(any()))
+            when(aiGradingService.grade(any(), isNull()))
                     .thenReturn(AssignmentAiGradingService.GradeResult.failed("Gemini returned HTTP 503"));
 
             service().runOnce();
@@ -719,7 +817,7 @@ class AssignmentsApiControllerCreatorTest {
             AssignmentSubmission bad = submission(11L, false);
             when(submissionRepo.findById(10L)).thenReturn(Optional.of(good));
             when(submissionRepo.findById(11L)).thenReturn(Optional.of(bad));
-            when(aiGradingService.grade(any())).thenAnswer(call -> ((AssignmentSubmission) call.getArgument(0)).getId() == 10L
+            when(aiGradingService.grade(any(), isNull())).thenAnswer(call -> ((AssignmentSubmission) call.getArgument(0)).getId() == 10L
                     ? AssignmentAiGradingService.GradeResult.graded(0.8, 3, "Good.", false)
                     : AssignmentAiGradingService.GradeResult.failed("Gemini returned HTTP 503"));
 
@@ -731,7 +829,7 @@ class AssignmentsApiControllerCreatorTest {
             }
 
             assertEquals(new AssignmentAiRegradeService.FixGradesStatus(false, 2, 2, 1, 1), service.getFixStatus());
-            verify(aiGradingService, org.mockito.Mockito.times(2)).grade(any());
+            verify(aiGradingService, org.mockito.Mockito.times(2)).grade(any(), isNull());
             verify(gradingService).recordAiGrade(eq(10L), eq(AssignmentSubmission.FIRST_REVISION), any());
             verify(gradingService, never()).recordAiGrade(eq(11L), anyInt(), any());
             verify(gradingService, never()).flagForAiRegrade(any(), anyInt());
@@ -744,7 +842,8 @@ class AssignmentsApiControllerCreatorTest {
 
         private AssignmentAiRegradeService service() {
             return new AssignmentAiRegradeService(submissionRepo, assignmentRepo,
-                    new SubmissionAiGrader(aiGradingService, gradingService, org.mockito.Mockito.mock(GradeReviewService.class)), gradingService, rubricService, jdbcTemplate);
+                    new SubmissionAiGrader(aiGradingService, gradingService, mock(GradeReviewService.class)),
+                    gradingService, rubricService, jdbcTemplate, mock(AiHouseSettingsRepository.class));
         }
 
         private static SubmissionGradingState aiGradedState(Long id, AssignmentAiGradingService.GradeResult result) {

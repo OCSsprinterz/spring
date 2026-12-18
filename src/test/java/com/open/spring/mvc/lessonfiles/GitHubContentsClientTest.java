@@ -2,6 +2,7 @@ package com.open.spring.mvc.lessonfiles;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
+import com.open.spring.system.ApplicationProperties;
 import org.junit.jupiter.api.*;
 import org.springframework.http.*;
 import org.springframework.web.client.RestTemplate;
@@ -11,29 +12,30 @@ import static org.springframework.test.web.client.response.MockRestResponseCreat
 import static org.junit.jupiter.api.Assertions.*;
 
 class GitHubContentsClientTest {
+    private static final String API = ApplicationProperties.get("github.api.base-url");
     private final RestTemplate rest = new RestTemplate();
     private final MockRestServiceServer server = MockRestServiceServer.createServer(rest);
-    private final GitHubContentsClient client = new GitHubContentsClient(rest);
+    private final GitHubContentsClient client = new GitHubContentsClient(rest, API);
     private final String token = "ghp_example_fixture_not_a_real_token";
     private final String path = "_projects/lessons/javascript/notebooks/2026-12-15-variables.ipynb";
-    private final String fileUrl = "https://api.github.com/repos/alice/pages/contents/_projects/lessons/javascript/notebooks/2026-12-15-variables.ipynb";
+    private final String fileUrl = API + "/repos/alice/pages/contents/_projects/lessons/javascript/notebooks/2026-12-15-variables.ipynb";
     private final String sha = "a".repeat(40);
     @AfterEach void verify() { server.verify(); }
 
     @Test void acceptsOnlyForksOfThePagesRepository() {
-        server.expect(requestTo("https://api.github.com/repos/alice/pages")).andExpect(header("Authorization", "Bearer " + token))
+        server.expect(requestTo(API + "/repos/alice/pages")).andExpect(header("Authorization", "Bearer " + token))
             .andRespond(withSuccess("{\"fork\":true,\"default_branch\":\"main\",\"parent\":{\"full_name\":\"Open-Coding-Society/pages\"}}", MediaType.APPLICATION_JSON));
         assertEquals("main", client.forkDefaultBranch(token, "alice", "pages"));
     }
 
     @Test void refusesARepositoryThatIsNotAPagesFork() {
-        server.expect(requestTo("https://api.github.com/repos/alice/pages"))
+        server.expect(requestTo(API + "/repos/alice/pages"))
             .andRespond(withSuccess("{\"fork\":false,\"default_branch\":\"main\"}", MediaType.APPLICATION_JSON));
         assertEquals("LESSON_NOT_A_FORK", assertThrows(LessonFileException.class, () -> client.forkDefaultBranch(token, "alice", "pages")).getCode());
     }
 
     @Test void listsOnlyLessonFilesFromTheBranchTree() {
-        server.expect(requestTo("https://api.github.com/repos/alice/pages/git/trees/" + sha + "?recursive=1"))
+        server.expect(requestTo(API + "/repos/alice/pages/git/trees/" + sha + "?recursive=1"))
             .andRespond(withSuccess("{\"tree\":[{\"type\":\"blob\",\"path\":\"" + path + "\"},{\"type\":\"blob\",\"path\":\"_config.yml\"},"
                 + "{\"type\":\"tree\",\"path\":\"_projects/lessons/javascript/notebooks\"}]}", MediaType.APPLICATION_JSON));
         assertEquals(java.util.List.of(path), client.lessonPaths(token, "alice", "pages", sha));

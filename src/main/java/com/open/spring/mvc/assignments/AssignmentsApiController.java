@@ -120,6 +120,8 @@ public class AssignmentsApiController {
         public List<AssignmentRubricService.HackWeight> hackWeights;
         /** A team-taught lesson: students give lesson feedback, and teachers see its Lesson Summary. */
         public boolean teamTeach;
+        /** The lesson's unit key, such as "java:2", or null when it has no unit. */
+        public String unit;
 
         public AssignmentDto(
                 Assignment assignment,
@@ -148,6 +150,7 @@ public class AssignmentsApiController {
             this.contentUrl = assignment.getContentUrl();
             this.hackWeights = AssignmentRubricService.readHackWeights(assignment.getHackWeights());
             this.teamTeach = Boolean.TRUE.equals(assignment.getTeamTeach());
+            this.unit = assignment.getUnit();
         }
 
         private static String extractResourceUploader(Assignment assignment) {
@@ -201,13 +204,13 @@ public class AssignmentsApiController {
             @RequestParam(required = false, defaultValue = "file") String assignmentType,
             @AuthenticationPrincipal UserDetails userDetails
     ) {
-        requireTeacherOrAdmin(userDetails);
+        Person requester = requireTeacherOrAdmin(userDetails);
         logger.debug("createAssignment called with name='{}' type='{}' points={} dueDate='{}' by user={}", name, type, assignmentType, points, dueDate, userDetails==null?"<anon>":userDetails.getUsername());
         Assignment newAssignment = new Assignment(name, type, description, points, dueDate, assignmentType);
         if (aiRubric != null && !aiRubric.isBlank()) {
             newAssignment.setAiRubric(aiRubric.trim());
         } else {
-            applyGeneratedRubric(newAssignment, name, description, pageContent);
+            applyGeneratedRubric(newAssignment, name, description, pageContent, requester);
         }
         newAssignment.setHackWeights(AssignmentRubricService.hackWeightsJson(pageContent));
         normalizeAssignmentSequenceForSqlite();
@@ -319,8 +322,8 @@ public class AssignmentsApiController {
      * Any authenticated user (student, person, teacher, admin) can create assignments.
      * If an assignment with the same contentUrl already exists, it returns that instead of creating a duplicate.
      *
-     * Metadata synchronization is separate from creation: creatorUids, courseCodes and teamTeach are only
-     * honored for the trusted Pages bot (ROLE_ASSIGNMENT_SYNC). Browser calls omit the parameter entirely
+     * Metadata synchronization is separate from creation: creatorUids, courseCodes, teamTeach and unit are
+     * only honored for the trusted Pages bot (ROLE_ASSIGNMENT_SYNC). Browser calls omit the parameter entirely
      * and keep their existing behavior.
      *
      * @param name The name of the assignment (required)
@@ -329,6 +332,7 @@ public class AssignmentsApiController {
      * @param creatorUids Repeated form fields naming the assignment owners by Person.uid (optional, sync bot only)
      * @param courseCodes Repeated canonical course group names (optional, sync bot only)
      * @param teamTeach The page's team_teach flag: homework waits for lesson feedback (optional, sync bot only)
+     * @param unit The page's unit (optional, sync bot only): absent leaves it as it is, blank clears it
      * @param userDetails The authenticated user making the request
      * @return The created or existing assignment with auto-generated ID
      */
@@ -345,6 +349,7 @@ public class AssignmentsApiController {
             @RequestParam(required = false) List<String> creatorUids,
             @RequestParam(required = false) List<String> courseCodes,
             @RequestParam(required = false) Boolean teamTeach,
+            @RequestParam(required = false) String unit,
             @AuthenticationPrincipal UserDetails userDetails
     ) {
         // Debug log input
@@ -380,9 +385,11 @@ public class AssignmentsApiController {
         boolean synchronizeCreators = creatorUids != null;
         boolean synchronizeCourses = courseCodes != null;
         boolean synchronizeTeamTeach = teamTeach != null;
+        // The sync script always sends unit, blank for a page without one, so dropping it clears it.
+        boolean synchronizeUnit = unit != null;
         List<Person> resolvedCreators = List.of();
         List<com.open.spring.mvc.groups.Groups> resolvedCourseGroups = List.of();
-        if (synchronizeCreators || synchronizeCourses || synchronizeTeamTeach) {
+        if (synchronizeCreators || synchronizeCourses || synchronizeTeamTeach || synchronizeUnit) {
             Person requester = personRepo.findByUid(userDetails.getUsername());
             if (!assignmentAuthorizationService.canSynchronizeAssignmentMetadata(requester)) {
                 logger.warn("Rejected assignment metadata synchronization from non-sync user '{}' for contentUrl {}",
@@ -416,6 +423,12 @@ public class AssignmentsApiController {
             } catch (IllegalArgumentException e) {
                 return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
             }
+        }
+        String resolvedUnit;
+        try {
+            resolvedUnit = AssignmentUnits.normalize(unit);
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
         }
 
         double resolvedPoints = points != null ? points : 1.0;
@@ -464,6 +477,10 @@ public class AssignmentsApiController {
                 || metadataChanged;
             if (synchronizeTeamTeach && teamTeach != Boolean.TRUE.equals(assignment.getTeamTeach())) {
                 assignment.setTeamTeach(teamTeach);
+                metadataChanged = true;
+            }
+            if (synchronizeUnit && !Objects.equals(resolvedUnit, assignment.getUnit())) {
+                assignment.setUnit(resolvedUnit);
                 metadataChanged = true;
             }
             if (metadataChanged) {
@@ -517,6 +534,9 @@ public class AssignmentsApiController {
             if (synchronizeTeamTeach) {
                 newAssignment.setTeamTeach(teamTeach);
             }
+            if (synchronizeUnit) {
+                newAssignment.setUnit(resolvedUnit);
+            }
 
             normalizeAssignmentSequenceForSqlite();
             Assignment savedAssignment = saveAssignmentWithRetry(newAssignment);
@@ -554,7 +574,7 @@ public class AssignmentsApiController {
             List<String> creatorUids,
             UserDetails userDetails) {
         return autoCreateAssignment(
-            name, contentUrl, description, points, dueDate, null, null, creatorUids, null, null, userDetails);
+            name, contentUrl, description, points, dueDate, null, null, creatorUids, null, null, null, userDetails);
     }
 
     /**
@@ -629,13 +649,14 @@ public class AssignmentsApiController {
      * rubric. Best-effort: any failure (no API key, bad response) leaves the assignment's
      * constructor-assigned {@link Assignment#DEFAULT_AI_RUBRIC} in place.
      */
-    private void applyGeneratedRubric(Assignment assignment, String name, String description, String pageContent) {
+    private void applyGeneratedRubric(Assignment assignment, String name, String description, String pageContent,
+            Person requester) {
         try {
             logger.info("Generating AI rubric for assignment '{}' (pageContentChars={}, descriptionPresent={})",
                 name,
                 pageContent == null ? 0 : pageContent.length(),
                 description != null && !description.isBlank());
-            String generated = rubricService.generateRubric(name, description, pageContent, assignment.getPoints());
+            String generated = rubricService.generateRubric(name, description, pageContent, assignment.getPoints(), requester);
             if (generated != null && !generated.isBlank()) {
                 assignment.setAiRubric(generated);
                 logger.info("Generated AI rubric for assignment '{}' ({} characters)", name, generated.length());
@@ -643,7 +664,7 @@ public class AssignmentsApiController {
                 logger.warn("AI rubric generation returned no rubric for assignment '{}'", name);
             }
         } catch (Exception e) {
-            logger.warn("Rubric generation failed for assignment '{}': {}", name, e.getMessage());
+            logger.warn("Rubric generation failed failureType={}", e.getClass().getSimpleName());
         }
     }
 
@@ -1023,16 +1044,16 @@ public class AssignmentsApiController {
         return value == null ? 0 : ((Number) value).longValue();
     }
 
-    /** Regenerates the assignment's AI rubric now (about 10-20s), then re-grades anything queued. */
+    /** Regenerates the assignment's AI rubric now, then re-grades anything queued. */
     @PostMapping("/{id}/ai-rubric/regenerate")
     public ResponseEntity<?> regenerateAiRubric(@PathVariable Long id, @AuthenticationPrincipal UserDetails userDetails) {
-        requireTeacherOrAdmin(userDetails);
+        Person requester = requireTeacherOrAdmin(userDetails);
         Assignment assignment = assignmentRepo.findById(id).orElse(null);
         if (assignment == null) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of("error", "Assignment not found"));
         }
         String generated = rubricService.generateRubric(
-                assignment.getName(), assignment.getDescription(), null, assignment.getPoints());
+                assignment.getName(), assignment.getDescription(), null, assignment.getPoints(), requester);
         if (generated == null || generated.isBlank()) {
             return ResponseEntity.status(HttpStatus.BAD_GATEWAY)
                     .body(Map.of("error", "The AI could not generate a rubric right now. Try again in a minute."));

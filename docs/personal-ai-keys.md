@@ -2,22 +2,27 @@
 
 ## Behavior and scope
 
-For an individually owned submission, grading tries the author's personal Gemini key, their
-personal Groq key, the existing system Gemini key, then the system Groq key. Teacher-triggered
-and background regrading use the same author's keys, not the teacher's. Group submissions
-use system keys only. Identical personal/system credentials are not tried twice.
+For live grading and other text generation, teachers and students have the same order:
+**your Gemini → your Groq → OCS Intelligence → system Gemini → system Groq**.
+The signed-in requester owns the personal keys. For example, a teacher using AI Regrade
+during an interview uses the teacher's keys, not the student's. For a group submission,
+only the member or staff account making the live request can supply personal keys.
+An ID in the payload never selects a credential. Existing grading permissions still apply.
 
-Missing keys, invalid/revoked keys, rate limits, provider outages, and timeouts advance to
-the next credential. Each credential gets one request with a 15-second timeout. Refusals,
-malformed responses, and invalid grading output stop that grading attempt rather than
-switching providers to bypass a refusal. Existing rubric parsing and score scaling remain
-unchanged. Grading failure keeps the submission saved for review; manual grading stays available.
+**Scheduled and backlog work never reads personal keys.** These jobs start with the
+configured house model (OCS Intelligence), then system Gemini, then system Groq.
+This includes automatic rubric generation and manually started batches. Individual
+**Grade now** and explicit rubric regeneration are live actions. Users without
+personal keys also start with the house model. See [provider fallback](grading-architecture.md#provider-fallback).
 
-JSON submission creation now requires authentication and verifies that the caller is the
-submitter, a member of the submitting group, or authorized staff. This prevents request-body
-IDs from selecting another student's personal AI credentials. Existing staff-only AI regrade
-permissions are unchanged. Rubric generation and unrelated AI tools still use their existing
-configuration; this feature changes only assignment submission grading.
+Missing options and duplicate keys for the same provider are skipped. Key failures,
+depleted credits (HTTP 402), rate limits, outages, timeouts, model capacity limits and
+incomplete or invalid answers advance to the next option. Safety refusals and interruptions
+stop the request. Cloud request timeouts preserve each task's existing budget: 15 seconds for
+grading and ordinary text, 20 seconds for rubrics, 30 seconds for chat and 60 seconds for setup
+report review. The house models share that task-specific budget across primary, backup and JSON-mode retry.
+If grading fails the submission remains saved and manual grading stays available.
+Key checks, the house server test prompt and audio transcription are not routed text requests.
 
 ## Profile API
 
@@ -51,14 +56,14 @@ rubric to make a smoke test score match production.
 
 Groq grading automatically budgets its response from the number of required weighted-hack
 scores, for every content type handled by the shared grader. The normal budget is
-`384 + 64 * hackCount`; above 800 it uses compact JSON/brief feedback with a budget of
-`256 + 32 * hackCount`. If that still exceeds 800, Groq is skipped and fallback continues.
+`512 + 96 * components`; above 800 it uses compact JSON/brief feedback with a budget of
+`384 + 48 * components` (minimum one component). If that still exceeds 800, Groq is skipped and fallback continues.
 No dashboard/frontmatter configuration is required, and assignment input is not shortened
 by this policy. The estimates do not guarantee available quota or that every result fits.
 
-Both personal and system Groq requests send `max_completion_tokens`. An explicit
+Both personal and system Groq grading requests send `max_completion_tokens`. An explicit
 `finish_reason: length` discards the incomplete result and permits fallback without retrying
-that credential. Safety refusals and other invalid output still stop as before. Gemini,
+that credential. Explicit safety refusals still stop the request. Gemini,
 rubric criteria, weighting, and model reasoning defaults are unchanged. These caps address
 the observed 1,000-output-token-per-minute limit, not all input/output rate limits.
 
@@ -72,10 +77,26 @@ October 21, 2026: after integrating current upstream, the complete Spring suite 
 remain intact. The corresponding Pages branch was integrated with `08fd2d85c`; its
 9 AI-profile tests, 5 Gist-profile tests, dependency check, and Makefile build passed.
 
-Enable `logging.level.com.open.spring.mvc.aiconnections=INFO` and
-`logging.level.com.open.spring.mvc.assignments.AssignmentAiGradingService=INFO` to see
-submission IDs, provider/source selection, skipped steps, HTTP failure status, timings,
-and grading-validation outcomes. Provider response receipt is not reported as a saved grade.
+Every AI request writes one `AI route` line from `AiGradingRouter`, which production logs at
+INFO (`logging.level.com.open.spring.mvc.aiconnections.AiGradingRouter=info`). It names the
+task, submission ID when there is one, `mode=live` (the requester's keys come first) or
+`mode=system` (school only), the result and the path, every step in order:
+
+```
+AI route task=grading submission=1930 mode=live result=served by=system/groq elapsedMs=1240 path=[personal/gemini:key_missing, personal/groq:key_missing, house:model_unconfigured, system/gemini:http_402(28ms), system/groq:ok(1206ms)]
+```
+
+The line is INFO when the first provider tried answers and WARN when any attempt failed or
+none answered. `result` is `served by=<source/provider>`, `exhausted` (every option skipped or
+failed), `stopped` (a safety refusal, interruption or non-retryable request) or `error`. A step
+shows its skip reason (`model_unconfigured`, `server_unreachable`, `key_missing`,
+`duplicate_credential`, `output_budget_exceeded`) or its outcome and time (`ok`, `http_<status>`,
+`invalid_answer`, `failed` for a timeout or connection problem). A 402 on the last step tried
+means nothing after it was configured, not that fallback was skipped.
+
+Set `logging.level.com.open.spring.mvc.aiconnections.AiGradingRouter=DEBUG` to see each step as
+it happens, and `logging.level.com.open.spring.mvc.assignments.AssignmentAiGradingService=INFO`
+for grading-validation outcomes. Provider response receipt is not reported as a saved grade.
 Enable INFO for `AssignmentSubmissionAPIController` / `AssignmentSubmissionUploadService`
 to also see their completed automatic-grade saves. Root logging can remain WARN.
 Never enable HTTP wire/header logging to troubleshoot keys. These diagnostics deliberately
@@ -93,12 +114,15 @@ Configure these in the environment of the Spring process, or its ignored `.env`:
 
 | Setting | Requirement |
 | --- | --- |
-| `AI_KEY_ENCRYPTION_KEY` | Stable Base64-encoded 32-byte key; required only for personal-key storage |
-| `GROQ_GRADING_MODEL` | Defaults to `llama-3.1-8b-instant` for personal and system Groq grading; override with an available, school-approved model supporting JSON output. Explicitly blank disables Groq. |
-| `GROQ_API_KEY` | Optional system Groq credential, used last |
-| `GROQ_SERVER` / `groq.api.url` | Groq chat-completions endpoint for personal and system requests; defaults to `https://api.groq.com/openai/v1/chat/completions` |
-| `gemini.api.key` | Existing system Gemini configuration; retain it for the third fallback |
-| `gemini.api.url` | Existing Gemini grading model endpoint; applies to personal and system Gemini requests |
+| `AI_KEY_ENCRYPTION_KEY` | Stable Base64-encoded 32-byte key for stored personal keys and a house key saved in the UI |
+| `AI_HOUSE_PRESET` / `AI_HOUSE_MODELS` | `OCS_INTELLIGENCE` and `primary,backup` model IDs (backup optional). Admin settings under **AI queue → Night grading** take precedence. A primary model is required. |
+| `AI_HOUSE_API_KEY` / `AI_HOUSE_TIMEOUT_SECONDS` | House credential if required by the server; background timeout per request (default 900 seconds) |
+| `GROQ_GRADING_MODEL` | Changes the model for personal and system Groq requests; the default model is `groq.grading-model` in `src/main/resources/application.properties`. Override only with an available, school-approved model supporting JSON output. Explicitly blank disables Groq. |
+| `GROQ_API_KEY` | Optional system Groq credential, last in both orders |
+| `GROQ_SERVER` / `groq.api.url` | Groq chat-completions endpoint for personal and system requests; default in `application.properties` |
+| `GEMINI_API_KEY` / `gemini.api.key` | Optional system Gemini credential, after the house model |
+| `GEMINI_API_URL` / `gemini.api.url` | Model endpoint for personal and system Gemini requests; default in `application.properties` |
+| `GEMINI_RUBRIC_FALLBACK_URL` / `gemini.api.rubric-fallback-url` | Alternate model tried once when a rubric request gets HTTP 404, only on the same server as `gemini.api.url`; default in `application.properties` |
 
 Check `GEMINI_API_URL` in the local `.env` as well: it overrides the model default
 in `application.properties`. A valid key can pass the `/models` connection check but
@@ -130,18 +154,18 @@ then deploy the backend before Pages. No frontend secrets or Flask changes are r
    securely as a single Base64 value, use the same value on every Spring instance, and
    retain it across releases. Do not paste it into a PR or logs. Back it up separately
    from the database; loss or replacement requires users to reconnect their AI keys.
-3. Groq grading defaults to `llama-3.1-8b-instant`. Optionally set
-   `GROQ_GRADING_MODEL=llama-3.1-8b-instant` explicitly, or choose another model available
-   to the intended accounts. This is a model ID, not a secret. An explicitly blank value
+3. For the default Groq model, see `groq.grading-model` in
+   `src/main/resources/application.properties`. Leave `GROQ_GRADING_MODEL` unset to use it,
+   or set it to another model available to the intended accounts. This is a model ID, not a secret. An explicitly blank value
    skips both personal and system Groq grading and disables Groq connection controls.
 4. Optionally configure `GROQ_API_KEY` for the final system fallback. Personal Groq keys
    do not require a system Groq key. Retain the existing `gemini.api.key` system setting
    (normally supplied by `GEMINI_API_KEY`) and verify `gemini.api.url`/`GEMINI_API_URL`
    targets an available model. Personal Gemini also uses that configured endpoint.
    Provider billing, model access, and quota must be valid independently of OCS settings.
-   `GROQ_SERVER` (Spring property `groq.api.url`) defaults to
-   `https://api.groq.com/openai/v1/chat/completions` for both personal and system requests;
-   metadata validation uses `/models` under that same API base.
+   `GROQ_SERVER` (Spring property `groq.api.url`) sets the endpoint for both personal and
+   system Groq requests; its default is in `application.properties`. Key validation for
+   Groq and Gemini uses `/models` under the same API base as the configured endpoint.
 5. Preserve the existing database and `GIST_TOKEN_ENCRYPTION_KEY`. Take a secure native
    database backup; ensure Spring can create `ai_connections` at startup. No database
    reset, manual schema replacement, JWT-secret change, Pages-bot change, or Flask update
@@ -150,10 +174,12 @@ then deploy the backend before Pages. No frontend secrets or Flask changes are r
    `available: true` and the intended providers' `modelConfigured: true`, without keys.
    Preserve credentialed CORS for the Pages origin and the existing `X-Origin: client`
    request header. No new CORS domain or browser-visible secret is introduced.
-7. Users connect eligible personal keys through production Profile Settings; local saved
+7. Select **OCS Intelligence** and a primary model in **AI queue → Night grading**.
+   Test the connection and send a test prompt. These checks target only the house server.
+8. Users connect eligible personal keys through production Profile Settings; local saved
    credentials are not transferred. Verify one authorized test submission saves and grades,
    then verify operational Gemini failure can fall back to Groq. A user without personal
-   keys uses configured system credentials; exhausting all providers leaves work saved
+   keys starts with the house model; exhausting all providers leaves work saved
    for manual review. Confirm existing Gist connections still work. Capture only sanitized
    provider/source/status and submission-ID evidence. Obtain school eligibility/privacy
    approval before general student rollout.
@@ -167,9 +193,9 @@ or personal information. Review [Gemini terms](https://ai.google.dev/gemini-api/
 [Groq terms](https://console.groq.com/docs/legal/services-agreement) before school rollout.
 
 Quotas apply per Google Cloud project and Groq organization, not independently per API key.
-Teacher/background regrading can also consume the author's quota or incur provider charges;
-the Profile panel discloses this. AI grades remain subject to human review.
+Interactive requests can consume the requester's personal quota or incur provider charges.
+School fallback can consume school quota. AI grades remain subject to human review.
 
-Automated tests use fake credentials, mocked provider HTTP responses, and isolated in-memory
-SQLite. They do not prove live provider availability. Never publish real keys, cookies,
+Automated tests use fake credentials, mocked or loopback provider responses and isolated
+SQLite databases. They do not prove live provider availability. Never publish real keys, cookies,
 JWTs, ciphertext, or private student work as test evidence.

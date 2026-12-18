@@ -78,8 +78,8 @@ public class HttpSender{
     }
 
 
-    public static boolean verifyGithub(String uid){
-        String location = "https://api.github.com/users/"+uid;
+    public static boolean verifyGithub(String apiBaseUrl, String uid){
+        String location = apiBaseUrl.replaceAll("/$", "") + "/users/"+uid;
         HashMap<String,String> contentHeaders = new HashMap<String,String>(0);
 
         Map<String,String> response = HttpSender.sendRequest(location,"GET",contentHeaders);

@@ -166,8 +166,16 @@ contract is no longer accepted. This is an internal provider-contract change; pu
 submission API shapes remain unchanged.
 
 `AiRubricAssessment` rejects missing/duplicate/unknown components, invalid fractions,
-earned work exceeding attempted work, unsupported grades, and ineligible bands. It
-calculates weighted attempted/earned percentages using only assignment-owned weights.
+earned work exceeding attempted work, and unsupported grades. It calculates weighted
+attempted/earned percentages using only assignment-owned weights. A proposed band the
+weighted attempted work isn't eligible for is lowered to the highest band it is eligible
+for (and work with no earned credit to 0.55), never raised, and the summary says so; the
+AI often over-estimates on weighted assignments with little visible evidence, and
+rejecting those replies left the work ungraded. The prompt lists each component's identifier
+in quotes (`- "Hack #1" (weight 20.0): ...`); a reply that names a component by its whole
+prompt line still counts when it starts with exactly one identifier followed by a non-letter,
+non-digit (`Hack #10` never counts as `Hack #1`). Unquoted, Gemini returned the whole line,
+and every weighted assignment whose hack headings end in "): Title" failed to grade.
 For an assignment without component weights, one `Assignment` component represents 100%;
 no MCQ/FRQ/code weights are invented. Eligibility is checked before display rounding.
 Malformed configured weights leave work ungraded rather than redistributing its weight.
@@ -197,20 +205,77 @@ new submissions is a separate follow-up. No cross-revision evidence or analytics
 No database migration, public API change, new required environment variable, Pages
 frontend change, or overnight-hours change is needed for this update.
 
+### Student site links
+
+A link to a page on a student's site (`<name>.github.io` or `<name>.opencodingsociety.com`)
+is graded from the page's text without scripts or styles (`AssignmentAiGradingService.pageText`).
+Lessons with a Game Runner keep their code in a module script (`const defaultCode = `...`.trim()`
+from Pages' `_includes/runners/game.html`), so `gameRunners` adds each runner's code and the
+level files its `gameLevelClasses` lists, resolved through the page's import map (`@assets/`)
+and read only from the page's own host. Shared engine imports aren't levels and are left out;
+a level that can't be read is marked as such and doesn't stop the grade. Caps: 3 runners,
+8 level files, 8,000 characters a file, 40,000 in all.
+
+A page that only redirects (a content script that does nothing but `location.replace(...)` or
+set `location`, as the lessons' root `index.md` does, or a meta refresh) is graded from the page
+it leads to on the same site, once, and the AI is told where the submitted page leads; when the
+target can't be read, the redirect alone is sent. A page without a Game Runner whose content has
+inline scripts that draw on a canvas (`getContext(`) sends those scripts (up to 3, 30,000
+characters), since those are games written straight into the page; the template's own scripts
+in the content don't draw and stay out. Test: `AssignmentAiGradingGameRunnerTest`.
+
+## Provider fallback
+
+`AiGradingRouter` uses the first **valid** answer. It uses the same order for grading,
+rubrics, hints, chat, reviews and other text generation.
+
+| Request | Provider order |
+| --- | --- |
+| Live action: submit or revise outside the night window, AI Regrade, individual Grade now, review evaluation, teacher creating or regenerating a rubric | Requester's Gemini → requester's Groq → OCS Intelligence → system Gemini → system Groq |
+| No personal keys, scheduled work, automatic rubrics, daytime queue, night pass, bulk repair or FRQ batch | OCS Intelligence → system Gemini → system Groq |
+
+The requester is the authenticated person acting now, not the submission owner, group or a
+user ID in a request body. This also applies to [teacher-requested similarity scans](similarity-scan.md).
+`generate(prompt, requester, readAnswer)` takes **null** for system work, even if a teacher
+clicked **Run queue now** or **Run night pass now**. Neither batch reads anyone's personal keys.
+
+Missing or disabled options and duplicate credentials are skipped. Bad keys, depleted credits
+(402), rate limits, timeouts, capacity limits, truncated answers and invalid assessments
+advance to the next option. Explicit safety refusals and interruptions stop the request.
+Rubrics use plain text, not grading JSON; a rubric model that returns 404 still gets one try
+of the alternate Gemini model (`gemini.api.rubric-fallback-url`, same server only). The caller validates each answer, including each house model's
+answer, before any grade write. Retries share the original revision and cannot displace a
+manual override. If every option fails, the submission stays saved.
+
+Under **AI queue → Night grading**, select **OCS Intelligence** and a primary model to use
+the school's server. Another configured house server occupies the same slot. The schedule
+controls automatic passes, not model availability. Interactive house requests share the
+task's existing timeout across primary, optional backup and JSON-mode retry. Background requests use
+the configured house timeout per request. Cloud attempts have their own timeouts, so a
+full route can take longer. Every request logs one `AI route` line naming who answered it, or
+that none did, with each step's skip reason or outcome in order (`docker compose logs web | grep 'AI route'`).
+See [provider diagnostics](personal-ai-keys.md#targeted-diagnostics).
+
 ## Night grading
 
-The self-hosted models (Qwen, Gemma 4 on the school GPUs) are free but too slow for the submit request, so they grade at night. `AssignmentNightGradingService` runs during a window (default 22:00 to 06:00 America/Los_Angeles) and prefers the house model, with API fallback:
+`AssignmentNightGradingService` owns automatic grading during the night window (default
+22:00 to 06:00 America/Los_Angeles).
 
 | Path | During the window |
 | --- | --- |
-| Night run | House model first, then the existing personal/system API cascade, one item at a time: queued submissions (`needs_ai_regrade`), then never AI-graded ones, then open assignments without a ready rubric. Each item is tried at most once a night. |
-| 5-minute cloud queue, "Run queue now", rubric requests after auto-create | Wait until the window closes. |
-| Student submits (`autoGrade`) | The revision is queued for the night run instead of graded. |
-| Teacher-clicked Grade now, AI re-grade, review AI evaluation | Unchanged (cloud). |
+| Night run | Uses only school providers, one item at a time: queued submissions (`needs_ai_regrade`), never AI-graded submissions, then open assignments without a ready rubric. |
+| 5-minute daytime queue, "Run queue now" | Wait until the window closes. |
+| Student submits (`autoGrade`), rubric requests after auto-create | Defer to the night run. |
+| Grade now, AI Regrade, review AI evaluation | Remain interactive and try the requester's keys first. |
 
-Without a house model, or while its server is down, the night run uses personal Gemini → personal Groq → system Gemini → system Groq. Operational failures advance the cascade; refusals and invalid grading output do not. API fallback may consume quota or incur charges. Each item is attempted once per night, and exhaustion leaves the submission saved for later review. If an assignment rubric cannot be generated, the shared grader uses the current default rubric. Grades go through `SubmissionAiGrader` and `SubmissionGradingService` like any AI grade, so manual grades, revisions and closed assignments are respected.
+If the house server is down or not configured, the run still proceeds with system Gemini
+and system Groq. That fallback can consume school quota. The queue shows the active run
+regardless of which provider answers. Scheduled passes try each submission once per night;
+a manual pass starts a new set of attempts. If an assignment rubric cannot be generated,
+the night run grades against the current default rubric. `SubmissionAiGrader` and
+`SubmissionGradingService` enforce the usual revision, closure and manual-grade rules.
 
-- `aiconnections/AiHouseModelClient` speaks the OpenAI-compatible API (`{url}/chat/completions`, `{url}/models`) that Ollama, vLLM and llama.cpp serve. It tries the primary model, then the backup; strips Qwen `<think>` blocks; and after a failed connection skips the server for 10 minutes. `AiGradingRouter.generateOvernight` is the only grading entry to it (similarity scans reach the same order through `generateInBackground`, see [similarity-scan.md](similarity-scan.md)) and preserves the submission author and required-hack count when falling back to Gemini/Groq.
+- `aiconnections/AiHouseModelClient` speaks the OpenAI-compatible API (`{url}/chat/completions`, `{url}/models`) that Ollama, vLLM and llama.cpp serve. It tries the primary model, then the backup; strips Qwen `<think>` blocks; and after a failed connection skips the server for 10 minutes.
 - `aiconnections/AiHouseSettingsRepository` holds the settings in `ai_house_settings` (name/value rows). A value saved on the page wins; otherwise these `.env` keys apply: `AI_HOUSE_PRESET` (for example `OCS_INTELLIGENCE`, the school's models at `https://ai.opencodingsociety.com/v1`), `AI_HOUSE_URL`, `AI_HOUSE_MODELS` (`primary,backup`), `AI_HOUSE_API_KEY`, `AI_HOUSE_TIMEOUT_SECONDS` (900), `NIGHT_GRADING_ENABLED`, `NIGHT_GRADING_START`, `NIGHT_GRADING_END`, `NIGHT_GRADING_ZONE`. A saved API key is encrypted with `AI_KEY_ENCRYPTION_KEY` and never returned.
 - The **Night grading** tab on `/mvc/synergy/ai-queue` shows the status and has a "Run night pass now" button. Admins edit the settings there: the model server dropdown comes from `AiHouseSettingsRepository.Preset` (its URL is a default the admin can edit, since in Docker `localhost` is the container), and the model dropdowns fill from the server's model list when the tab opens, the server or URL changes, or **Test connection** is clicked. When the GPU box is ready, add a preset line with its URL and models and it appears in the dropdown. Teachers see the settings read-only.
 

@@ -1,6 +1,7 @@
 package com.open.spring.mvc.aiconnections;
 
 import java.io.IOException;
+import java.net.URI;
 import java.util.Base64;
 import java.util.Map;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -24,21 +25,36 @@ class AiProviderConfigurationTest {
         return new AiProviderClient(new ObjectMapper(),
             environment.getRequiredProperty("gemini.api.url"),
             environment.getRequiredProperty("groq.grading-model"),
-            environment.getRequiredProperty("groq.api.url"));
+            environment.getRequiredProperty("groq.api.url"),
+            environment.getRequiredProperty("gemini.api.rubric-fallback-url"));
     }
 
-    @Test void defaultsConfigureBothModelsButDoNotInventCredentialsOrEncryptionKey() throws IOException {
+    private static Object field(AiProviderClient client, String name) {
+        return ReflectionTestUtils.getField(client, name);
+    }
+
+    @Test void clientUsesTheEndpointsAndModelInApplicationPropertiesButInventsNoCredentials() throws IOException {
         var environment = environment(Map.of());
-        assertEquals("https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent",
-            environment.getProperty("gemini.api.url"));
-        assertEquals("https://api.groq.com/openai/v1/chat/completions",
-            environment.getProperty("groq.api.url"));
+        var client = client(environment);
+        String geminiUrl = environment.getRequiredProperty("gemini.api.url");
+        String groqUrl = environment.getRequiredProperty("groq.api.url");
+        assertEquals(geminiUrl, field(client, "geminiUrl"));
+        assertEquals(groqUrl, field(client, "groqChatUrl"));
+        assertEquals(environment.getRequiredProperty("groq.grading-model"), field(client, "groqModel"));
+        assertEquals(environment.getRequiredProperty("gemini.api.rubric-fallback-url"),
+            field(client, "geminiRubricFallbackUrl"));
+        assertFalse(geminiUrl.isBlank());
+        assertFalse(groqUrl.isBlank());
+        assertFalse(((String) field(client, "groqModel")).isBlank());
+        assertTrue(client.isConfigured(AiProvider.gemini));
+        assertTrue(client.isConfigured(AiProvider.groq));
+        assertEquals(URI.create(geminiUrl).getHost(), URI.create((String) field(client, "geminiModelsUrl")).getHost());
+        assertEquals(URI.create(groqUrl).getHost(), URI.create((String) field(client, "groqModelsUrl")).getHost());
+        assertEquals(URI.create(geminiUrl).getHost(),
+            URI.create((String) field(client, "geminiRubricFallbackUrl")).getHost());
         assertEquals("", environment.getProperty("groq.api.key"));
-        assertEquals("llama-3.1-8b-instant", environment.getProperty("groq.grading-model"));
         assertEquals("", environment.getProperty("ai.key.encryption-key"));
         assertFalse(new AiKeyCipher(environment.getProperty("ai.key.encryption-key")).isAvailable());
-        assertTrue(client(environment).isConfigured(AiProvider.gemini));
-        assertTrue(client(environment).isConfigured(AiProvider.groq));
     }
 
     @Test void explicitlyBlankModelDisablesGroqWithoutDisablingGemini() throws IOException {
@@ -48,6 +64,15 @@ class AiProviderConfigurationTest {
         assertTrue(client(environment).isConfigured(AiProvider.gemini));
     }
 
+    @Test void aBrokenEndpointOnlyDisablesThatProvider() throws IOException {
+        var brokenGroq = client(environment(Map.of("GROQ_SERVER", "bad URL")));
+        assertFalse(brokenGroq.isConfigured(AiProvider.groq));
+        assertTrue(brokenGroq.isConfigured(AiProvider.gemini));
+        var brokenGemini = client(environment(Map.of("GEMINI_API_URL", "bad URL")));
+        assertFalse(brokenGemini.isConfigured(AiProvider.gemini));
+        assertTrue(brokenGemini.isConfigured(AiProvider.groq));
+    }
+
     @Test void uppercaseDeploymentSettingsEnablePersonalStorageAndConfigureBothGroqEndpoints() throws IOException {
         String encryptionKey = Base64.getEncoder().encodeToString(new byte[32]);
         var environment = environment(Map.of(
@@ -55,10 +80,11 @@ class AiProviderConfigurationTest {
             "GROQ_GRADING_MODEL", "test-model",
             "GROQ_API_KEY", "fake-system-key",
             "GROQ_SERVER", "https://example.test/custom/v1/chat/completions",
-            "GEMINI_API_URL", "https://example.test/gemini:generateContent"));
+            "GEMINI_API_URL", "https://example.test/v1beta/models/custom:generateContent",
+            "GEMINI_RUBRIC_FALLBACK_URL", "https://example.test/v1beta/models/other:generateContent"));
         assertEquals("fake-system-key", environment.getProperty("groq.api.key"));
         assertEquals("test-model", environment.getProperty("groq.grading-model"));
-        assertEquals("https://example.test/gemini:generateContent", environment.getProperty("gemini.api.url"));
+        assertEquals("https://example.test/v1beta/models/custom:generateContent", environment.getProperty("gemini.api.url"));
         var cipher = new AiKeyCipher(environment.getProperty("ai.key.encryption-key"));
         assertTrue(cipher.isAvailable());
         assertEquals("fake-personal-key",
@@ -70,6 +96,8 @@ class AiProviderConfigurationTest {
             ReflectionTestUtils.getField(client, "groqChatUrl"));
         assertEquals("https://example.test/custom/v1/models",
             ReflectionTestUtils.getField(client, "groqModelsUrl"));
+        assertEquals("https://example.test/v1beta/models", field(client, "geminiModelsUrl"));
+        assertEquals("https://example.test/v1beta/models/other:generateContent", field(client, "geminiRubricFallbackUrl"));
     }
 
     @Test void directSpringPropertyOverridesRemainSupported() throws IOException {

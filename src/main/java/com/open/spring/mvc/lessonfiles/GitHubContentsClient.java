@@ -12,6 +12,8 @@ import org.apache.hc.client5.http.config.RequestConfig;
 import org.apache.hc.client5.http.impl.classic.HttpClients;
 import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManagerBuilder;
 import org.apache.hc.core5.util.Timeout;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.*;
 import org.springframework.http.client.HttpComponentsClientHttpRequestFactory;
 import org.springframework.stereotype.Service;
@@ -30,8 +32,11 @@ public class GitHubContentsClient {
     public record Saved(String sha, String commitUrl) {}
 
     private final RestTemplate rest;
+    private final String apiBaseUrl;
 
-    public GitHubContentsClient() {
+    @Autowired
+    public GitHubContentsClient(@Value("${github.api.base-url}") String apiBaseUrl) {
+        this.apiBaseUrl = apiBaseUrl.replaceAll("/$", "");
         var timeout = Timeout.ofSeconds(15);
         var config = RequestConfig.custom().setResponseTimeout(timeout).setConnectionRequestTimeout(timeout).build();
         var connections = PoolingHttpClientConnectionManagerBuilder.create()
@@ -40,7 +45,10 @@ public class GitHubContentsClient {
             .setConnectionManager(connections).setDefaultRequestConfig(config).disableRedirectHandling().build()));
     }
 
-    GitHubContentsClient(RestTemplate rest) { this.rest = rest; }
+    GitHubContentsClient(RestTemplate rest, String apiBaseUrl) {
+        this.rest = rest;
+        this.apiBaseUrl = apiBaseUrl.replaceAll("/$", "");
+    }
 
     /** The fork's default branch, after checking it is a fork of Open-Coding-Society/pages. */
     public String forkDefaultBranch(String token, String owner, String repo) {
@@ -126,12 +134,12 @@ public class GitHubContentsClient {
         return new Saved(newSha, commitUrl);
     }
 
-    private static URI uri(String... segments) {
-        return UriComponentsBuilder.fromHttpUrl("https://api.github.com").pathSegment(segments).encode().build().toUri();
+    private URI uri(String... segments) {
+        return UriComponentsBuilder.fromHttpUrl(apiBaseUrl).pathSegment(segments).encode().build().toUri();
     }
 
-    private static URI contentsUri(String owner, String repo, String path, String ref) {
-        var builder = UriComponentsBuilder.fromHttpUrl("https://api.github.com")
+    private URI contentsUri(String owner, String repo, String path, String ref) {
+        var builder = UriComponentsBuilder.fromHttpUrl(apiBaseUrl)
             .pathSegment("repos", owner, repo, "contents").pathSegment(path.split("/"));
         if (ref != null) builder.queryParam("ref", ref);
         return builder.encode().build().toUri();
